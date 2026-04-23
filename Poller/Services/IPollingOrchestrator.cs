@@ -12,10 +12,10 @@ namespace Poller.Services
         Task<PollingResponse> StartPollingAsync<TRequest, TResponse>(
             string pollingType,
             TRequest request,
-            PollingOptions options = null,
+            PollingOptions? options = null,
             CancellationToken cancellationToken = default);
 
-        Task<PollingStatusResponse> GetStatusAsync(Guid pollingId, CancellationToken cancellationToken = default);
+        Task<PollingStatusResponse?> GetStatusAsync(Guid pollingId, CancellationToken cancellationToken = default);
 
         Task<bool> CancelPollingAsync(Guid pollingId, CancellationToken cancellationToken = default);
 
@@ -28,10 +28,10 @@ namespace Poller.Services
     public class PollingResponse
     {
         public Guid PollingId { get; set; }
-        public string PollingType { get; set; }
+        public string PollingType { get; set; } = "";
         public PollingStatus Status { get; set; }
         public DateTime StartedAt { get; set; }
-        public string StatusUrl { get; set; }
+        public string StatusUrl { get; set; } = "";
     }
 
     public class PollingStatusResponse
@@ -40,20 +40,20 @@ namespace Poller.Services
         public PollingStatus Status { get; set; }
         public int Attempts { get; set; }
         public DateTime? CompletedAt { get; set; }
-        public object Result { get; set; }
-        public string FailureReason { get; set; }
+        public object? Result { get; set; }
+        public string? FailureReason { get; set; }
         public TimeSpan? Duration { get; set; }
-        public List<PollingAttemptSummary> RecentAttempts { get; set; }
+        public List<PollingAttemptSummary> RecentAttempts { get; set; } = new();
     }
 
     public class PollingAttemptSummary
     {
-        public int  AttemptNumber { get; set; }
+        public int AttemptNumber { get; set; }
         public DateTime Timestamp { get; set; }
         public bool Success { get; set; }
-        public decimal Duration { get; set; }
-        public string Error { get; set; }
-}
+        public TimeSpan Duration { get; set; }
+        public string? Error { get; set; }
+    }
 
     public class PollingUpdateEvent
     {
@@ -61,8 +61,8 @@ namespace Poller.Services
         public PollingStatus Status { get; set; }
         public int AttemptNumber { get; set; }
         public DateTime Timestamp { get; set; }
-        public string Message { get; set; }
-        public object PartialResult { get; set; }
+        public string Message { get; set; } = "";
+        public object? PartialResult { get; set; }
     }
 
     public class PollingOptions
@@ -73,6 +73,6 @@ namespace Poller.Services
         public TimeSpan? Timeout { get; set; }
         public double? BackoffMultiplier { get; set; }
         public bool NotifyOnEachAttempt { get; set; } = false;
-        public Dictionary<string, string> Metadata { get; set; }
+        public Dictionary<string, string>? Metadata { get; set; }
     }
 }

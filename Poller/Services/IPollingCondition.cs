@@ -1,25 +1,16 @@
-﻿using Poller.Extensions;
-
 namespace Poller.Services
 {
-    // Abstractions/IPollingCondition.cs
+    /// <summary>
+    /// Defines the terminal conditions for a polling operation.
+    /// Implement this interface to express when polling should stop with success or failure.
+    /// </summary>
+    /// <typeparam name="TResponseData">The type returned by the polling strategy.</typeparam>
     public interface IPollingCondition<TResponseData>
     {
+        /// <summary>Returns <c>true</c> when the polling goal has been reached.</summary>
         bool IsComplete(TResponseData response);
+
+        /// <summary>Returns <c>true</c> when the operation has failed and should not be retried.</summary>
         bool IsFailed(TResponseData response);
     }
-
-    public class PaymentPollingCondition : IPollingCondition<PaymentPollingResponse>
-    {
-        public bool IsComplete(PaymentPollingResponse response)
-        {
-            return response.Status == "COMPLETED" || response.Status == "SUCCESS";
-        }
-
-        public bool IsFailed(PaymentPollingResponse response)
-        {
-            return response.Status == "FAILED" || response.Status == "DECLINED" || response.Status == "ERROR";
-        }
-    }
-
 }

@@ -13,7 +13,7 @@ namespace Poller.Services
         private readonly ILogger<AppInsightsMetricsTracker> _logger;
         private readonly ThreadSafeMetricsAggregator _aggregator;
         private readonly ConcurrentDictionary<string, long> _activePollings = new();
-        private readonly Timer _aggregationTimer;
+        private readonly Timer? _aggregationTimer;
 
         public AppInsightsMetricsTracker(
             TelemetryClient telemetryClient,
@@ -145,7 +145,7 @@ namespace Poller.Services
             _aggregator.IncrementCounter($"domain_event_{pollingType}_{eventName}");
         }
 
-        private void SendAggregatedMetrics(object state)
+        private void SendAggregatedMetrics(object? state)
         {
             try
             {

@@ -18,7 +18,7 @@ namespace Poller.Services
         private readonly SemaphoreSlim _cleanupLock = new(1, 1);
         private readonly TimeSpan _retentionPeriod;
         private readonly ILogger<ConcurrentPollingRepository<TRequestData, TResponseData>> _logger;
-        private Timer _cleanupTimer;
+        private Timer? _cleanupTimer;
 
         public ConcurrentPollingRepository(
             IOptions<PollingServiceConfiguration> configuration,
@@ -29,7 +29,7 @@ namespace Poller.Services
             StartCleanupTimer();
         }
 
-        public Task<PollingRequest<TRequestData, TResponseData>> GetAsync(Guid id)
+        public Task<PollingRequest<TRequestData, TResponseData>?> GetAsync(Guid id)
         {
             _storage.TryGetValue(id, out var request);
             return Task.FromResult(request?.Clone()); // Return clone for thread safety
@@ -45,7 +45,7 @@ namespace Poller.Services
         public Task UpdateAsync(PollingRequest<TRequestData, TResponseData> request)
         {
             var clone = request.Clone();
-            _storage.TryUpdate(request.Id, clone, clone);
+            _storage.AddOrUpdate(request.Id, clone, (_, _) => clone);
             return Task.CompletedTask;
         }
 
@@ -70,7 +70,7 @@ namespace Poller.Services
             _cleanupTimer = new Timer(CleanupOldRequests, null, _retentionPeriod, _retentionPeriod);
         }
 
-        private async void CleanupOldRequests(object state)
+        private async void CleanupOldRequests(object? state)
         {
             await _cleanupLock.WaitAsync();
             try
@@ -100,7 +100,6 @@ namespace Poller.Services
         }
     }
 
-    // Extension method for cloning
     public static class PollingRequestExtensions
     {
         public static PollingRequest<TRequest, TResponse> Clone<TRequest, TResponse>(
@@ -111,6 +110,7 @@ namespace Poller.Services
                 Id = request.Id,
                 RequestData = request.RequestData,
                 CreatedAt = request.CreatedAt,
+                CompletedAt = request.CompletedAt,
                 Configuration = request.Configuration,
                 Status = request.Status,
                 Attempts = request.Attempts?.ToList() ?? new List<PollingAttempt>(),

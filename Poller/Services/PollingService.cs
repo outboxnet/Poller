@@ -55,7 +55,7 @@ namespace Poller.Services
 
         public async Task<Guid> EnqueuePollingAsync(
             TRequestData requestData,
-            PollingConfiguration configuration = null,
+            PollingConfiguration? configuration = null,
             CancellationToken cancellationToken = default)
         {
             var request = new PollingRequest<TRequestData, TResponseData>
@@ -78,7 +78,7 @@ namespace Poller.Services
             return request.Id;
         }
 
-        public async Task<PollingRequest<TRequestData, TResponseData>> GetPollingStatusAsync(Guid id)
+        public async Task<PollingRequest<TRequestData, TResponseData>?> GetPollingStatusAsync(Guid id)
         {
             // Thread-safe read with lock
             _repositoryLock.EnterReadLock();
@@ -237,9 +237,9 @@ namespace Poller.Services
                             new Dictionary<string, double> { ["DataSize"] = 1 });
                     }
 
-                    if (pollingResult.IsSuccess && condition.IsComplete(pollingResult.Data))
+                    if (pollingResult.IsSuccess && condition.IsComplete(pollingResult.Data!))
                     {
-                        await CompleteRequestAsync(request, pollingResult.Data, attempts, DateTime.UtcNow - startTime);
+                        await CompleteRequestAsync(request, pollingResult.Data!, attempts, DateTime.UtcNow - startTime);
                         Interlocked.Increment(ref _totalSuccessCount);
                         return;
                     }
@@ -251,7 +251,7 @@ namespace Poller.Services
                         return;
                     }
 
-                    if (pollingResult.IsSuccess && condition.IsFailed(pollingResult.Data))
+                    if (pollingResult.IsSuccess && condition.IsFailed(pollingResult.Data!))
                     {
                         await FailRequestAsync(request, "Domain-specific failure condition met", attempts);
                         Interlocked.Increment(ref _totalFailureCount);
@@ -288,7 +288,7 @@ namespace Poller.Services
         private async Task UpdateRequestStatusAsync(
             PollingRequest<TRequestData, TResponseData> request,
             PollingStatus status,
-            string failureReason)
+            string? failureReason)
         {
             // Thread-safe update with lock
             _repositoryLock.EnterWriteLock();
@@ -317,6 +317,7 @@ namespace Poller.Services
             try
             {
                 request.Status = PollingStatus.Completed;
+                request.CompletedAt = DateTime.UtcNow;
                 request.Result = result;
                 request.Attempts = attempts.ToList();
 
@@ -347,6 +348,7 @@ namespace Poller.Services
             try
             {
                 request.Status = PollingStatus.Failed;
+                request.CompletedAt = DateTime.UtcNow;
                 request.FailureReason = failureReason;
                 request.Attempts = attempts.ToList();
 
@@ -383,7 +385,7 @@ namespace Poller.Services
     internal class PollingRequestState
     {
         public Guid RequestId { get; set; }
-        public CancellationTokenSource CancellationTokenSource { get; set; }
+        public CancellationTokenSource? CancellationTokenSource { get; set; }
         public DateTime StartTime { get; set; }
         public int RetryCount { get; set; }
     }

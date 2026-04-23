@@ -1,145 +1,106 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using System;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Threading.Channels;
-using System.Threading.Tasks;
 
 namespace Poller.Services
 {
+    /// <summary>
+    /// Default implementation of <see cref="IPollingOrchestrator"/>.
+    /// Delegates to the typed <see cref="PollingService{TRequestData,TResponseData}"/> instances
+    /// registered in the DI container and routes status / cancel calls via
+    /// <see cref="PollingHandlerRegistry"/> — no reflection or <c>dynamic</c> required.
+    /// </summary>
     public class PollingOrchestrator : IPollingOrchestrator
     {
         private readonly IServiceProvider _serviceProvider;
         private readonly IPollingMetricsTracker _metricsTracker;
+        private readonly PollingHandlerRegistry _registry;
         private readonly ILogger<PollingOrchestrator> _logger;
-        private readonly ConcurrentDictionary<Guid, List<Func<PollingUpdateEvent, Task>>> _subscribers;
-        private readonly ConcurrentDictionary<Guid, DateTime> _lastUpdateTime;
+        private readonly ConcurrentDictionary<Guid, List<Func<PollingUpdateEvent, Task>>> _subscribers = new();
 
         public PollingOrchestrator(
             IServiceProvider serviceProvider,
             IPollingMetricsTracker metricsTracker,
+            PollingHandlerRegistry registry,
             ILogger<PollingOrchestrator> logger)
         {
             _serviceProvider = serviceProvider;
             _metricsTracker = metricsTracker;
+            _registry = registry;
             _logger = logger;
-            _subscribers = new ConcurrentDictionary<Guid, List<Func<PollingUpdateEvent, Task>>>();
-            _lastUpdateTime = new ConcurrentDictionary<Guid, DateTime>();
         }
 
         public async Task<PollingResponse> StartPollingAsync<TRequest, TResponse>(
             string pollingType,
             TRequest request,
-            PollingOptions options = null,
+            PollingOptions? options = null,
             CancellationToken cancellationToken = default)
         {
-            // Get or create the polling service for this type
-            var pollingService = GetPollingService<TRequest, TResponse>();
+            var pollingService = _serviceProvider.GetRequiredService<PollingService<TRequest, TResponse>>();
 
-            // Create configuration
             var config = new PollingConfiguration
             {
-                MaxAttempts = options?.MaxAttempts ?? 30,
-                InitialDelay = options?.InitialDelay ?? TimeSpan.FromSeconds(1),
-                MaxDelay = options?.MaxDelay ?? TimeSpan.FromSeconds(30),
-                Timeout = options?.Timeout ?? TimeSpan.FromMinutes(5),
+                MaxAttempts      = options?.MaxAttempts      ?? 30,
+                InitialDelay     = options?.InitialDelay     ?? TimeSpan.FromSeconds(1),
+                MaxDelay         = options?.MaxDelay         ?? TimeSpan.FromSeconds(30),
+                Timeout          = options?.Timeout          ?? TimeSpan.FromMinutes(5),
                 BackoffMultiplier = options?.BackoffMultiplier ?? 2.0
             };
 
-            // Enqueue the polling request
             var pollingId = await pollingService.EnqueuePollingAsync(request, config, cancellationToken);
 
-            // Track metadata if provided
-            if (options?.Metadata != null && options.Metadata.Any())
+            // Register typed handlers — no reflection, no dynamic
+            _registry.Register(
+                pollingId,
+                async ct =>
+                {
+                    var data = await pollingService.GetPollingStatusAsync(pollingId);
+                    return data is null ? null : BuildStatusResponse(pollingId, data);
+                },
+                ct => pollingService.CancelPollingAsync(pollingId));
+
+            if (options?.Metadata is { Count: > 0 } metadata)
             {
                 _metricsTracker.RecordDomainMetric(pollingType, "PollingMetadata",
-                    options.Metadata.ToDictionary(kvp => kvp.Key, kvp => 1.0));
+                    metadata.ToDictionary(kvp => kvp.Key, _ => 1.0));
             }
 
             _metricsTracker.RecordPollingStarted(pollingType);
 
-            // Start background monitoring if notifications requested
             if (options?.NotifyOnEachAttempt == true)
-            {
                 _ = MonitorPollingProgressAsync(pollingId, pollingType, cancellationToken);
-            }
 
             return new PollingResponse
             {
-                PollingId = pollingId,
+                PollingId   = pollingId,
                 PollingType = pollingType,
-                Status = PollingStatus.Pending,
-                StartedAt = DateTime.UtcNow,
-                StatusUrl = $"/api/polling/{pollingId}"
+                Status      = PollingStatus.Pending,
+                StartedAt   = DateTime.UtcNow,
+                StatusUrl   = $"/api/polling/{pollingId}"
             };
         }
 
-        public async Task<PollingStatusResponse> GetStatusAsync(Guid pollingId, CancellationToken cancellationToken = default)
+        public Task<PollingStatusResponse?> GetStatusAsync(
+            Guid pollingId,
+            CancellationToken cancellationToken = default)
+            => _registry.GetStatusAsync(pollingId, cancellationToken);
+
+        public async Task<bool> CancelPollingAsync(
+            Guid pollingId,
+            CancellationToken cancellationToken = default)
         {
-            // Need to determine the type - in production, store type mapping
-            var pollingData = await GetPollingDataAsync(pollingId);
-            if (pollingData == null)
-                return null;
-
-            var duration = pollingData.CompletedAt.HasValue
-                ? pollingData.CompletedAt.Value - pollingData.CreatedAt
-                : (TimeSpan?)null;
-
-            return new PollingStatusResponse
-            {
-                PollingId = pollingId,
-                Status = pollingData.Status,
-                Attempts = pollingData.Attempts?.Count ?? 0,
-                CompletedAt = pollingData.Status == PollingStatus.Completed ? DateTime.UtcNow : (DateTime?)null,
-                Result = pollingData.Result,
-                FailureReason = pollingData.FailureReason,
-                Duration = duration,
-                RecentAttempts = pollingData.Attempts?
-                    .OrderByDescending(a => a.AttemptNumber)
-                    .Take(5)
-                    .Select(a => new PollingAttemptSummary
-                    {
-                        AttemptNumber = a.AttemptNumber,
-                        Timestamp = a.EndTime,
-                        Success = a.IsSuccess,
-                        Duration = a.Duration,
-                        Error = a.ErrorMessage
-                    }).ToList()
-            };
-        }
-
-        public async Task<bool> CancelPollingAsync(Guid pollingId, CancellationToken cancellationToken = default)
-        {
-            var cancelled = false;
-
-            // Try to cancel in all known polling services
-            foreach (var serviceType in GetRegisteredPollingServices())
-            {
-                var method = serviceType.GetMethod("CancelPollingAsync");
-                if (method != null)
-                {
-                    var service = _serviceProvider.GetRequiredService(serviceType);
-                    var result = await (Task<bool>)method.Invoke(service, new object[] { pollingId, cancellationToken });
-                    if (result)
-                    {
-                        cancelled = true;
-                        break;
-                    }
-                }
-            }
+            var cancelled = await _registry.CancelAsync(pollingId, cancellationToken);
 
             if (cancelled)
             {
                 await NotifySubscribersAsync(pollingId, new PollingUpdateEvent
                 {
                     PollingId = pollingId,
-                    Status = PollingStatus.Cancelled,
+                    Status    = PollingStatus.Cancelled,
                     Timestamp = DateTime.UtcNow,
-                    Message = "Polling cancelled by user"
+                    Message   = "Polling cancelled"
                 });
             }
 
@@ -150,128 +111,142 @@ namespace Poller.Services
             Guid pollingId,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
-            var queue = Channel.CreateUnbounded<PollingUpdateEvent>();
+            var channel = Channel.CreateUnbounded<PollingUpdateEvent>();
 
-            var handler = new Func<PollingUpdateEvent, Task>(async update =>
-            {
-                await queue.Writer.WriteAsync(update, cancellationToken);
-            });
+            Task Handler(PollingUpdateEvent update)
+                => channel.Writer.WriteAsync(update, cancellationToken).AsTask();
 
-            // Subscribe
-            _subscribers.AddOrUpdate(pollingId,
-                new List<Func<PollingUpdateEvent, Task>> { handler },
-                (_, list) => { list.Add(handler); return list; });
+            _subscribers.AddOrUpdate(
+                pollingId,
+                _ => new List<Func<PollingUpdateEvent, Task>> { Handler },
+                (_, list) => { list.Add(Handler); return list; });
 
             try
             {
-                // Send initial status
                 var status = await GetStatusAsync(pollingId, cancellationToken);
-                if (status != null)
+                if (status is not null)
                 {
                     yield return new PollingUpdateEvent
                     {
                         PollingId = pollingId,
-                        Status = status.Status,
+                        Status    = status.Status,
                         Timestamp = DateTime.UtcNow,
-                        Message = $"Current status: {status.Status}"
+                        Message   = $"Current status: {status.Status}"
                     };
                 }
 
-                // Stream updates
-                await foreach (var update in queue.Reader.ReadAllAsync(cancellationToken))
+                await foreach (var update in channel.Reader.ReadAllAsync(cancellationToken))
                 {
                     yield return update;
+
+                    if (update.Status is PollingStatus.Completed or PollingStatus.Failed
+                        or PollingStatus.TimedOut or PollingStatus.Cancelled)
+                        break;
                 }
             }
             finally
             {
-                // Unsubscribe
                 if (_subscribers.TryGetValue(pollingId, out var handlers))
                 {
-                    handlers.Remove(handler);
-                    if (!handlers.Any())
+                    handlers.Remove(Handler);
+                    if (handlers.Count == 0)
                         _subscribers.TryRemove(pollingId, out _);
                 }
+                channel.Writer.TryComplete();
             }
         }
 
-        private async Task MonitorPollingProgressAsync(Guid pollingId, string pollingType, CancellationToken cancellationToken)
+        // ── Helpers ──────────────────────────────────────────────────────────────
+
+        private static PollingStatusResponse BuildStatusResponse<TReq, TResp>(
+            Guid pollingId,
+            PollingRequest<TReq, TResp> data)
         {
+            var duration = data.CompletedAt.HasValue
+                ? data.CompletedAt.Value - data.CreatedAt
+                : (TimeSpan?)null;
+
+            return new PollingStatusResponse
+            {
+                PollingId     = pollingId,
+                Status        = data.Status,
+                Attempts      = data.Attempts?.Count ?? 0,
+                CompletedAt   = data.CompletedAt,
+                Result        = data.Result,
+                FailureReason = data.FailureReason,
+                Duration      = duration,
+                RecentAttempts = data.Attempts?
+                    .OrderByDescending(a => a.AttemptNumber)
+                    .Take(5)
+                    .Select(a => new PollingAttemptSummary
+                    {
+                        AttemptNumber = a.AttemptNumber,
+                        Timestamp     = a.EndTime,
+                        Success       = a.IsSuccess,
+                        Duration      = a.Duration,
+                        Error         = a.ErrorMessage
+                    })
+                    .ToList() ?? new()
+            };
+        }
+
+        private async Task MonitorPollingProgressAsync(
+            Guid pollingId,
+            string pollingType,
+            CancellationToken cancellationToken)
+        {
+            DateTime lastUpdate = DateTime.MinValue;
+
             while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(1000, cancellationToken);
-
-                var status = await GetStatusAsync(pollingId, cancellationToken);
-                if (status == null) break;
-
-                var lastUpdate = _lastUpdateTime.GetOrAdd(pollingId, DateTime.MinValue);
-                if (status.Attempts > 0 && status.RecentAttempts.Any() &&
-                    status.RecentAttempts.First().Timestamp > lastUpdate)
+                try
                 {
-                    var latestAttempt = status.RecentAttempts.First();
-                    await NotifySubscribersAsync(pollingId, new PollingUpdateEvent
+                    await Task.Delay(1000, cancellationToken);
+
+                    var status = await GetStatusAsync(pollingId, cancellationToken);
+                    if (status is null) break;
+
+                    if (status.RecentAttempts is { Count: > 0 })
                     {
-                        PollingId = pollingId,
-                        Status = status.Status,
-                        AttemptNumber = latestAttempt.AttemptNumber,
-                        Timestamp = latestAttempt.Timestamp,
-                        Message = latestAttempt.Success ? "Attempt succeeded" : $"Attempt failed: {latestAttempt.Error}",
-                        PartialResult = status.Result
-                    });
+                        var latest = status.RecentAttempts[0];
+                        if (latest.Timestamp > lastUpdate)
+                        {
+                            await NotifySubscribersAsync(pollingId, new PollingUpdateEvent
+                            {
+                                PollingId     = pollingId,
+                                Status        = status.Status,
+                                AttemptNumber = latest.AttemptNumber,
+                                Timestamp     = latest.Timestamp,
+                                Message       = latest.Success
+                                    ? "Attempt succeeded"
+                                    : $"Attempt failed: {latest.Error}",
+                                PartialResult = status.Result
+                            });
 
-                    _lastUpdateTime[pollingId] = latestAttempt.Timestamp;
+                            lastUpdate = latest.Timestamp;
+                        }
+                    }
+
+                    if (status.Status is PollingStatus.Completed or PollingStatus.Failed
+                        or PollingStatus.TimedOut or PollingStatus.Cancelled)
+                        break;
                 }
-
-                if (status.Status == PollingStatus.Completed ||
-                    status.Status == PollingStatus.Failed ||
-                    status.Status == PollingStatus.TimedOut ||
-                    status.Status == PollingStatus.Cancelled)
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
                 {
+                    _logger.LogWarning(ex, "Error monitoring polling progress for {PollingId}", pollingId);
                     break;
                 }
             }
         }
 
-        private async Task NotifySubscribersAsync(Guid pollingId, PollingUpdateEvent updateEvent)
+        private async Task NotifySubscribersAsync(Guid pollingId, PollingUpdateEvent update)
         {
-            if (_subscribers.TryGetValue(pollingId, out var handlers))
+            if (_subscribers.TryGetValue(pollingId, out var handlers) && handlers.Count > 0)
             {
-                var tasks = handlers.Select(h => h(updateEvent));
+                var tasks = handlers.Select(h => h(update));
                 await Task.WhenAll(tasks);
             }
-        }
-
-        private PollingService<TRequest, TResponse> GetPollingService<TRequest, TResponse>()
-        {
-            return _serviceProvider.GetRequiredService<PollingService<TRequest, TResponse>>();
-        }
-
-        private async Task<dynamic> GetPollingDataAsync(Guid pollingId)
-        {
-            // Try to find the polling data from any repository
-            foreach (var repoType in GetRegisteredRepositories())
-            {
-                var repo = _serviceProvider.GetRequiredService(repoType);
-                var method = repoType.GetMethod("GetAsync");
-                if (method != null)
-                {
-                    var result = await (Task<dynamic>)method.Invoke(repo, new object[] { pollingId });
-                    if (result != null)
-                        return result;
-                }
-            }
-            return null;
-        }
-
-        private IEnumerable<Type> GetRegisteredPollingServices()
-        {
-            // In production, maintain a registry
-            return new[] { typeof(PollingService<,>) };
-        }
-
-        private IEnumerable<Type> GetRegisteredRepositories()
-        {
-            return new[] { typeof(IPollingRepository<,>) };
         }
     }
 }
