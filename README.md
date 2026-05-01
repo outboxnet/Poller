@@ -1,5 +1,7 @@
 # Poller
 
+> **This package has moved.** The Dragonfire suite is now developed in a single repository: [`outboxnet/Dragonfire`](https://github.com/outboxnet/Dragonfire). Visit it for the latest version and the full suite of packages.
+
 A production-ready .NET 8 polling framework with exponential backoff, configurable retry strategies, real-time progress streaming, and pluggable metrics.
 
 [![NuGet](https://img.shields.io/nuget/v/Poller.svg)](https://www.nuget.org/packages/Poller)
